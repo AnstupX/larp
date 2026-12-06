@@ -1038,12 +1038,15 @@ impl<'a> Lanes<'a> {
                 self.wave_any[b] = self.wave_kind(last);
             }
             // A branch a stripped form left out: the block only goes on, and the lane's
-            // condition for it is kept beside the path conditions (it narrows no edge).
+            // condition for it (its EXEC bit clear, whether the console's branch was
+            // `s_cbranch_execz` or the `s_cbranch_execnz` over a far jump) is kept beside
+            // the path conditions (it narrows no edge).
             if let Exit::Jump(_) = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
-                && last.name() == "s_cbranch_execz"
+                && matches!(last.name(), "s_cbranch_execz" | "s_cbranch_execnz")
             {
-                self.left[b] = Some(self.branch(last));
+                let exec = self.exec(last);
+                self.left[b] = Some(self.b.not(exec));
             }
         }
         execs
