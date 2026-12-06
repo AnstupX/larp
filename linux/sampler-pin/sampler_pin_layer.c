@@ -365,13 +365,23 @@ places_start(Device *d)
       VkPipeline p = VK_NULL_HANDLE;
       if (d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &p) == VK_SUCCESS) {
          if (d->pinned_count == pinned_cap) {
-            pinned_cap = pinned_cap ? pinned_cap * 2 : 64;
-            VkPipeline *grown = realloc(d->pinned, pinned_cap * sizeof(VkPipeline));
-            if (grown)
-               d->pinned = grown;
+            const size_t grown_cap = pinned_cap ? pinned_cap * 2 : 64;
+            VkPipeline *grown = realloc(d->pinned, grown_cap * sizeof(VkPipeline));
+            if (!grown) {
+               /* Keep the old array and capacity intact: writing the new
+                * pipeline would pass its end. Drop it and stop pinning. */
+               if (d->DestroyPipeline)
+                  d->DestroyPipeline(d->device, p, NULL);
+               refused++;
+               fprintf(stderr,
+                       "larp-sampler-pin: out of memory growing the pinned list at %zu entries; pinning stopped\n",
+                       d->pinned_count);
+               break;
+            }
+            d->pinned = grown;
+            pinned_cap = grown_cap;
          }
-         if (d->pinned && d->pinned_count < pinned_cap)
-            d->pinned[d->pinned_count++] = p;
+         d->pinned[d->pinned_count++] = p;
          made++;
       } else {
          refused++;
@@ -398,8 +408,14 @@ layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbac
       return r;
 
    Instance *i = calloc(1, sizeof(*i));
-   if (!i)
+   if (!i) {
+      /* The driver's instance is already made: undo it before failing. */
+      PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)gipa(*out, "vkDestroyInstance");
+      if (destroy)
+         destroy(*out, alloc);
+      *out = VK_NULL_HANDLE;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    i->key = dispatch_key(*out);
    i->instance = *out;
    i->gipa = gipa;
@@ -428,7 +444,8 @@ layer_DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
    pthread_mutex_unlock(&objects_lock);
    if (!i)
       return;
-   i->DestroyInstance(instance, alloc);
+   if (i->DestroyInstance)
+      i->DestroyInstance(instance, alloc);
    free(i);
 }
 
@@ -457,10 +474,48 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
          break;
       }
    }
+   if (has_desc_heap) {
+      /* The name alone is not enough: the device must enable the feature
+       * and the physical device must support it, or pinning would create
+       * pipelines with a layout the driver never agreed to. */
+      const VkPhysicalDeviceDescriptorHeapFeaturesEXT *enabled =
+         (const VkPhysicalDeviceDescriptorHeapFeaturesEXT *)find_pnext(
+            info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT);
+      has_desc_heap = enabled && enabled->descriptorHeap == VK_TRUE;
+      if (has_desc_heap) {
+         VkPhysicalDeviceDescriptorHeapFeaturesEXT supported = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT,
+         };
+         VkPhysicalDeviceFeatures2 features = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &supported,
+         };
+         PFN_vkGetPhysicalDeviceFeatures2 get_features =
+            (PFN_vkGetPhysicalDeviceFeatures2)inst->gipa(inst->instance, "vkGetPhysicalDeviceFeatures2");
+         if (!get_features)
+            get_features =
+               (PFN_vkGetPhysicalDeviceFeatures2)inst->gipa(inst->instance, "vkGetPhysicalDeviceFeatures2KHR");
+         if (get_features) {
+            get_features(physical, &features);
+            has_desc_heap = supported.descriptorHeap == VK_TRUE;
+         } else {
+            has_desc_heap = false;
+         }
+      }
+      if (!has_desc_heap)
+         fprintf(stderr,
+                 "larp-sampler-pin: VK_EXT_descriptor_heap named without its descriptorHeap feature; pinning disabled\n");
+   }
 
    Device *d = calloc(1, sizeof(*d));
-   if (!d)
+   if (!d) {
+      /* The driver's device is already made: undo it before failing. */
+      PFN_vkDestroyDevice destroy = (PFN_vkDestroyDevice)gdpa(*out, "vkDestroyDevice");
+      if (destroy)
+         destroy(*out, alloc);
+      *out = VK_NULL_HANDLE;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    d->key = dispatch_key(*out);
    d->device = *out;
    d->gdpa = gdpa;
@@ -500,7 +555,8 @@ layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
          d->DestroyPipeline(device, d->pinned[i], NULL);
    }
    free(d->pinned);
-   d->DestroyDevice(device, alloc);
+   if (d->DestroyDevice)
+      d->DestroyDevice(device, alloc);
    free(d);
 }
 
@@ -510,7 +566,9 @@ layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t co
                              VkPipeline *out)
 {
    Device *d = device_of(device);
-   if (d && d->descriptor_heap) {
+   if (!d || !d->CreateComputePipelines)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (d->descriptor_heap) {
       for (uint32_t i = 0; i < count; i++)
          places_note(&infos[i].stage);
    }
@@ -523,7 +581,9 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
                               VkPipeline *out)
 {
    Device *d = device_of(device);
-   if (d && d->descriptor_heap) {
+   if (!d || !d->CreateGraphicsPipelines)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (d->descriptor_heap) {
       for (uint32_t i = 0; i < count; i++)
          for (uint32_t k = 0; k < infos[i].stageCount; k++)
             places_note(&infos[i].pStages[k]);
