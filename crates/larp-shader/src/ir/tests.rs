@@ -62,8 +62,12 @@ fn far_early_out(extra: &[u32], work_at_end: bool) -> Program {
 fn a_far_early_out_is_left_out_by_both_stripped_forms() {
     let p = far_early_out(&[], false);
     assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
-    // (with the marks of the programs that keep their left-out branches, too: this branch has
-    // none, its instruction goes)
+    let store = |p: &Program| {
+        p.blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "buffer_store_dword"))
+            .expect("the store")
+    };
     for gone in [false, true] {
         let forms = with_gone(gone, || {
             [
@@ -75,13 +79,134 @@ fn a_far_early_out_is_left_out_by_both_stripped_forms() {
         for (name, form) in forms {
             let form = form
                 .unwrap_or_else(|| panic!("without {name}, gone {gone}: the far early-out stays"));
-            assert_eq!(
-                branches_named(&form, "s_cbranch_execnz"),
-                0,
-                "without {name}, gone {gone}"
-            );
+            if gone {
+                // The mark stays, and `left` sees the early-out and the code behind it.
+                assert_eq!(
+                    branches_named(&form, "s_cbranch_execnz"),
+                    1,
+                    "without {name}, gone {gone}"
+                );
+                let sites = left(&form);
+                assert_eq!(sites.len(), 1, "without {name}, gone {gone}");
+                let site = &sites[0];
+                assert!(site.ends, "without {name}, gone {gone}");
+                assert!(site.region[store(&form)], "without {name}, gone {gone}");
+                let end = form
+                    .blocks
+                    .iter()
+                    .position(|b| b.exit == Exit::End)
+                    .expect("the end");
+                assert!(!site.region[end], "without {name}, gone {gone}");
+            } else {
+                // Without the marks the far jump's branch goes, as before.
+                assert_eq!(
+                    branches_named(&form, "s_cbranch_execnz"),
+                    0,
+                    "without {name}, gone {gone}"
+                );
+                assert!(left(&form).is_empty(), "without {name}, gone {gone}");
+            }
         }
     }
+}
+
+/// [`far_early_out`], with the words between the far jump and the end (instead of the
+/// default store) given by `rest`: a load, a loop, a store.
+fn far_early_out_over(rest: &[u32]) -> Program {
+    let jump = [
+        0xBE8E_1F00,                 // s_getpc_b64 s[14:15]
+        0x800E_FF0E,
+        4 * (4 + rest.len() as u32), // s_add_u32 s14, s14, the way to the end
+        0x820F_800F,                 // s_addc_u32 s15, s15, 0
+        0xBE80_200E,                 // s_setpc_b64 s[14:15]
+    ];
+    let mut words = vec![
+        0x7D88_0000,                                    // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                                    // s_and_saveexec_b64 s[12:13], vcc
+        0xBF89_0000 | jump.len() as u32,                // s_cbranch_execnz over the jump
+    ];
+    words.extend_from_slice(&jump);
+    words.extend_from_slice(rest);
+    built(&words)
+}
+
+/// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0` (soffset = null).
+const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+}
+
+/// The store of [`far_early_out`]'s rest.
+const STORE: [u32; 4] = [
+    0x7E02_0281, // v_mov_b32 v1, 1
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0x38 << 26 | 0x1C << 18 | 1 << 12,
+    0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+];
+
+/// A far early-out whose region loads SMEM and loops on a counter: a wave with no lane
+/// left leaves the loop at its test (`ways`), so the branch may stay left out.
+fn far_early_out_over_a_counted_loop() -> Program {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&s_load_dwordx4(20, 8));
+    rest.extend_from_slice(&[
+        0x7E28_0501,          // v_readfirstlane_b32 s20, v1
+        0xBE95_0380,          // s_mov_b32 s21, 0
+        0x8015_8115,          // s_add_u32 s21, s21, 1
+        0xBF0A_1415,          // s_cmp_lt_u32 s21, s20
+        0xBF85_0000 | 0xFFFD, // s_cbranch_scc1 back to the add
+    ]);
+    rest.extend_from_slice(&STORE);
+    far_early_out_over(&rest)
+}
+
+/// A far early-out whose region loads SMEM and loops for ever: a wave with no lane left
+/// would walk it to the iteration limit.
+fn far_early_out_over_an_endless_loop() -> Program {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&s_load_dwordx4(20, 8));
+    rest.push(0xBF82_0000 | 0xFFFD); // s_branch back to the load
+    far_early_out_over(&rest)
+}
+
+#[test]
+fn a_far_early_out_over_a_load_and_a_counted_loop_keeps_its_mark_and_left() {
+    let p = far_early_out_over_a_counted_loop();
+    let form = with_gone(true, || without_early_outs(&p)).expect("left out, as a mark");
+    assert_eq!(branches_named(&form, "s_cbranch_execnz"), 1);
+    let sites = left(&form);
+    assert_eq!(sites.len(), 1);
+    let site = &sites[0];
+    assert!(site.ends);
+    // The structure knows the left-out branch and that its lane bit is EXEC clear.
+    let st = crate::structure::structure(&form).expect("structure");
+    assert!(st.left.contains_key(&site.block));
+    assert_ne!(st.left[&site.block], crate::structure::Bool::TRUE);
+}
+
+#[test]
+fn a_far_early_out_over_an_endless_loop_is_kept_unfit() {
+    let p = far_early_out_over_an_endless_loop();
+    assert!(with_gone(true, || without_early_outs(&p)).is_none());
+}
+
+#[test]
+fn a_strict_endless_loop_keeps_its_skip_even_as_a_mark() {
+    let body = [0xBF82_0000 | 0xFFFF]; // s_branch to itself
+    let mut words = vec![
+        0x7D88_0000,                     // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                     // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
+    ];
+    words.extend_from_slice(&body);
+    words.extend_from_slice(&STORE[..2]);
+    words.extend_from_slice(&STORE[2..]);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    let p = built(&words);
+    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+    assert!(
+        with_gone(true, || without_skips(&p, true)).is_none(),
+        "the strict endless loop keeps its skip"
+    );
 }
 
 #[test]

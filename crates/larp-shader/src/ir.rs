@@ -1318,13 +1318,15 @@ fn unfit(p: &Program) -> Vec<usize> {
     bad
 }
 
-/// Whether block `b` ends in an `s_cbranch_execz`, which a stripped form that leaves it out
-/// keeps as the mark of where a wave would have left ([`left`]).
+/// Whether block `b` ends in a branch a stripped form that leaves it out keeps as the mark
+/// of where a wave would have left ([`left`]): `s_cbranch_execz` (the console takes it when
+/// no lane is left) or `s_cbranch_execnz` over a far jump to the end (it takes that one when
+/// a lane is left, and the jump goes to the end otherwise).
 fn is_mark(p: &Program, b: usize) -> bool {
     p.blocks[b]
         .insts
         .last()
-        .is_some_and(|i| i.name() == "s_cbranch_execz")
+        .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
 }
 
 /// Whether block `b` only ends the program.
@@ -1708,7 +1710,9 @@ pub(crate) struct Left {
 
 /// The branches a stripped form of the program left out ([`Left`]), in block order. A block
 /// that ends in `s_cbranch_execz` and only goes on is such a branch: [`build`] gives every
-/// conditional branch two ways out.
+/// conditional branch two ways out. So is one that ends in `s_cbranch_execnz` over a far
+/// jump: its target is where a wave with a lane left goes on, and the far jump takes a wave
+/// with no lane left to the program's end.
 pub(crate) fn left(p: &Program) -> Vec<Left> {
     let n = p.blocks.len();
     let mut out = Vec::new();
@@ -1716,11 +1720,41 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
         let (Exit::Jump(first), Some(last)) = (block.exit, block.insts.last()) else {
             continue;
         };
-        if last.name() != "s_cbranch_execz" {
+        let mark = last.name();
+        if mark != "s_cbranch_execz" && mark != "s_cbranch_execnz" {
             continue;
         }
         let next = last.machine.offset as i64 + 4 * last.machine.words.len() as i64;
         let target = next + 4 * i64::from(last.machine.words[0] as u16 as i16);
+        if mark == "s_cbranch_execnz" {
+            // The branch's target is the block the stripped block only goes on to; from
+            // there the program runs to its end. The far jump (the other way) is not in
+            // the program any more.
+            if p.blocks[first].offset as i64 != target {
+                continue;
+            }
+            let mut reachable = vec![false; n];
+            let mut stack = vec![first];
+            while let Some(x) = stack.pop() {
+                if reachable[x] {
+                    continue;
+                }
+                reachable[x] = true;
+                if ends_program(p, x) {
+                    continue;
+                }
+                stack.extend(p.blocks[x].exit.successors());
+            }
+            let to = (0..n).find(|&x| reachable[x] && ends_program(p, x));
+            // The end blocks are where the branch's other way goes, not code behind it.
+            for x in 0..n {
+                if ends_program(p, x) {
+                    reachable[x] = false;
+                }
+            }
+            out.push(Left { block: b, region: reachable, ends: true, to });
+            continue;
+        }
         let at_target = |x: usize| p.blocks[x].offset as i64 == target;
         let mut region = vec![false; n];
         let mut stack = vec![first];
