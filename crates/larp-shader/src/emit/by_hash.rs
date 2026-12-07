@@ -18,13 +18,15 @@
 //!   data): the 16 hex digits whose first 8 the `translate` tool prints as `~code` beside a
 //!   container's `#hash`.
 //!
-//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
+//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`],
+//!   [`IDLE_BUFFER_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
-//!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
+//!   [`idle_buffer_reads`], [`lowering`], [`stripped_gone`]: the lists' analyses are general,
+//!   the lists say for which programs they are on). The key is the hash a program is known by
+//!   ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
 //! Containers that differ only around the code share either of the first two keys, so such a
@@ -259,6 +261,23 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 
 fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
+}
+
+/// Programs whose buffer loads can run on lanes outside EXEC in a stripped form, at an
+/// address those lanes' registers happen to hold (`lower::idle_zero`,
+/// `lower::with_idle_buffer_reads`): each load a lane outside its guard reads byte 0
+/// instead, inside the buffer it reads through. The NVIDIA driver stopped the program with
+/// "Out-Of-Range Address" and the device with Xid 109 on the console address (the entry says
+/// which load).
+const IDLE_BUFFER_READS: &[u64] = include!("by_hash/idle_buffer_reads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_BUFFER_READS`].
+pub(super) fn idle_buffer_reads(c: &Container) -> bool {
+    idle_buffer_reads_of(hash(c))
+}
+
+fn idle_buffer_reads_of(h: u64) -> bool {
+    IDLE_BUFFER_READS.contains(&h)
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
@@ -497,9 +516,9 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
-/// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
-/// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
+/// as one digest (tags 1–7 for rules/tables, tag 9 for `IDLE_BUFFER_READS`, and
+/// tags 11–17 for scoped subsystems: `rayquery.rs` + `sites/plan.rs` for
+/// `sites`, `alike.rs` for `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
@@ -670,6 +689,10 @@ fn rules_digest_with_scoped(
         push_tag!(5);
         any = true;
     }
+    if idle_buffer_reads_of(h) {
+        push_tag!(9);
+        any = true;
+    }
     if stripped_gone_of(h) {
         push_tag!(6);
         any = true;
@@ -788,11 +811,12 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("IDLE_BUFFER_READS", IDLE_BUFFER_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
@@ -820,7 +844,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1115,6 +1139,7 @@ mod tests {
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
+            .chain(IDLE_BUFFER_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
             .chain(BATCHED_LANE_READS.iter().copied())
@@ -1144,12 +1169,61 @@ mod tests {
                 let eq_vals = rule_of(h1) == rule_of(h2)
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && idle_buffer_reads_of(h1) == idle_buffer_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }
         rows.clear();
+    }
+
+    #[test]
+    fn idle_read_rules_name_their_programs() {
+        assert!(idle_lds_reads_of(0xcbf9_b65f_2249_ba96));
+        assert!(idle_lds_reads_of(0xbad0_1f53_f532_48e5));
+        assert!(idle_buffer_reads_of(0xe07a_678d_3f79_d4cd));
+        assert!(!idle_buffer_reads_of(0xcbf9_b65f_2249_ba96));
+        assert!(!idle_lds_reads_of(0xe07a_678d_3f79_d4cd));
+    }
+
+    /// The digest `rules_digest` makes for the program takes tag 9 (`IDLE_BUFFER_READS`),
+    /// and only for that program; the LDS list keeps tag 5.
+    #[test]
+    fn rules_digest_includes_idle_buffer_rule() {
+        let plain = cs_program(false, [1, 1, 1]);
+        let mut tags = Vec::new();
+        let target = rules_digest(
+            0xe07a_678d_3f79_d4cd,
+            Some(&plain),
+            Rules::default(),
+            false,
+            Some(&mut tags),
+        );
+        assert!(tags.contains(&9), "the digest takes tag 9: {tags:?}");
+        assert!(!tags.contains(&5));
+        assert_ne!(target, NO_RULES);
+
+        tags.clear();
+        let lds = rules_digest(
+            0xbad0_1f53_f532_48e5,
+            Some(&plain),
+            Rules::default(),
+            false,
+            Some(&mut tags),
+        );
+        assert!(tags.contains(&5) && !tags.contains(&9), "{tags:?}");
+        assert_ne!(lds, NO_RULES);
+
+        tags.clear();
+        let other = rules_digest(
+            0x1234_5678_9abc_def0,
+            Some(&plain),
+            Rules::default(),
+            false,
+            Some(&mut tags),
+        );
+        assert_eq!(other, NO_RULES);
     }
 }
 

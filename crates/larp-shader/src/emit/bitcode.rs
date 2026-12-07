@@ -210,7 +210,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -1732,6 +1732,81 @@ impl Writer {
         }
         out
     }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct Finished {
+    /// The optimized module's instructions, in value order ([`V::Inst`]).
+    pub ops: Vec<(Op, Ty)>,
+    /// Each constant's integer value ([`V::Const`]), `None` for other kinds.
+    pub ints: Vec<Option<i64>>,
+    /// Each function's name ([`Op::Call`]'s first field).
+    pub funcs: Vec<String>,
+    /// Instructions present in the emitted DXIL (indexed by [`V::Inst`], all of `ops`).
+    pub live: Vec<bool>,
+    /// The live instructions' ids, ascending.
+    pub live_insts: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The optimized module of the last [`super::shader::Shader::finish`] on this thread.
+    static FINISHED: std::cell::RefCell<Option<Finished>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Module {
+    pub(crate) fn finished(&self) -> Finished {
+        let mut finished = Finished {
+            ops: self.insts.iter().map(|i| (i.op.clone(), i.ty)).collect(),
+            ints: self
+                .consts
+                .iter()
+                .map(|(_, c)| if let Const::Int(x) = c { Some(*x) } else { None })
+                .collect(),
+            funcs: self.funcs.iter().map(|f| f.name.clone()).collect(),
+            live: {
+                // What `write` lays out: the reachable blocks in layout order, every body
+                // instruction, and the phis its own liveness pass keeps.
+                let reached = self.reached();
+                let phi_live = self.live();
+                let mut live = vec![false; self.insts.len()];
+                for (b, block) in self.blocks.iter().enumerate() {
+                    if !reached[b] {
+                        continue;
+                    }
+                    for &i in &block.body {
+                        live[i as usize] = true;
+                    }
+                    for &i in &block.phis {
+                        live[i as usize] |= phi_live[i as usize];
+                    }
+                }
+                live
+            },
+            live_insts: Vec::new(),
+        };
+        finished.live_insts = finished
+            .live
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &live)| live.then_some(i))
+            .collect();
+        finished
+    }
+}
+
+/// Records the optimized module of a shader finishing on this thread, for tests.
+#[cfg(test)]
+pub(crate) fn remember_finished(m: &Module) {
+    FINISHED.set(Some(m.finished()));
+}
+
+/// Takes the optimized module recorded by the last finish on this thread, for tests.
+#[cfg(test)]
+pub(crate) fn take_finished() -> Option<Finished> {
+    FINISHED.take()
 }
 
 #[cfg(test)]

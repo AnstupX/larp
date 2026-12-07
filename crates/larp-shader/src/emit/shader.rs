@@ -885,6 +885,8 @@ impl Shader {
         if single_return() {
             self.m.single_return();
         }
+        #[cfg(test)]
+        super::bitcode::remember_finished(&self.m);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

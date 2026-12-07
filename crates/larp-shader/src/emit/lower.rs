@@ -2452,6 +2452,19 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many idles [`Lower::idle_zero`] turned into byte 0 on this thread, for tests.
+    static IDLE_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many idles [`Lower::idle_zero`] has turned into byte 0 on this thread since the last
+/// call, for tests.
+#[cfg(test)]
+pub(super) fn take_idle_zeros() -> usize {
+    IDLE_ZEROS.take()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2461,6 +2474,8 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_idle_buffer_reads`].
+    static IDLE_BUFFER_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -2519,6 +2534,26 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     IDLE_LDS_READS.set(was);
     r
+}
+
+/// Runs `f` with (`on`) the buffer loads of lanes outside EXEC kept inside their buffer:
+/// such a lane reads byte 0, where it otherwise reads at whatever its address register
+/// holds. For the programs [`super::by_hash::idle_buffer_reads`] names, so that every other
+/// program is lowered as before.
+#[cfg(test)]
+pub(super) fn idle_buffer_reads_on() -> bool {
+    IDLE_BUFFER_READS.get()
+}
+
+pub(super) fn with_idle_buffer_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IDLE_BUFFER_READS.set(self.0);
+        }
+    }
+    let _restore = Restore(IDLE_BUFFER_READS.replace(on));
+    f()
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -6093,6 +6128,20 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(at, Bin::LShr, word, sh);
         let t = self.s.m.bin(at, Bin::And, t, one);
         self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// `addr` for an active lane, byte 0 for a lane outside `idle`'s guard: the select sits at
+    /// [`Self::cur`], where the load it feeds is inserted.
+    fn idle_zero(&mut self, idle: Option<V>, addr: V) -> V {
+        match idle {
+            Some(g) => {
+                #[cfg(test)]
+                IDLE_ZEROS.set(IDLE_ZEROS.get() + 1);
+                let zero = self.s.m.i32(0);
+                self.s.m.select(self.cur, g, addr, zero)
+            }
+            None => addr,
+        }
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
@@ -14259,8 +14308,6 @@ impl<'a> Lower<'a> {
             return Err(name);
         }
         let site = (b, i);
-        let guard = self.guard(b, i)?;
-        let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
         // min and max, exchange; compare-exchange apart.
@@ -14278,6 +14325,10 @@ impl<'a> Lower<'a> {
             Some("cmpswap") => Some(u32::MAX),
             Some(_) => return Err(name),
         };
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        // A load, not a store or atomic, and a lane outside its guard: read byte 0.
+        let idle_buf = guard.filter(|_| !store && atomic.is_none() && IDLE_BUFFER_READS.get());
         // Byte and 16-bit accesses: bits, and whether a load sign-extends.
         let narrow = match name {
             "buffer_load_ubyte" | "buffer_store_byte" => Some((8, false)),
@@ -14411,6 +14462,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
+                let a = self.idle_zero(idle_buf, a);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
                     None => self.cbuffer_dword(h, a),
@@ -14468,6 +14520,7 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
+                    let at = l.idle_zero(idle_buf, at);
                     let r = l.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -14701,6 +14754,7 @@ impl<'a> Lower<'a> {
                 return Err("a typed-format load by index");
             }
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            let off = self.idle_zero(idle_buf, off);
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -14717,6 +14771,7 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
+            let index = self.idle_zero(idle_buf, index);
             if scalar_uint || halves {
                 if let Some(place) = half {
                     self.half_views.insert(place);
@@ -14753,6 +14808,7 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = self.idle_zero(idle_buf, off);
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -16846,3 +16902,6 @@ mod walked_tests {
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
 }
+
+#[cfg(test)]
+mod idle_buffer_tests;
