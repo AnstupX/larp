@@ -158,6 +158,96 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Counts for the offline audit of [`guard_left_loads`]: how many guarded read sites
+/// were put behind their guard, and why the others were not.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GuardLeftLoads {
+    /// Reads wrapped in `if (guard) { load }`.
+    pub protected: u32,
+    /// Guarded reads left alone: the guard was `None` (the read runs in every lane).
+    pub guard_none: u32,
+    /// Guarded reads whose descriptor comes from a phi/select/per-lane form, which
+    /// [`crate::emit::lower::Lower::descriptor_phi`] cannot place inside the branch.
+    pub descriptor_phi: u32,
+    /// Guarded reads whose descriptor path needs a wave-collective form (a waterfall
+    /// descriptor load).
+    pub collective: u32,
+    /// Guarded reads outside the switch's scope: another stage, a host of 64-lane waves,
+    /// or an IR form with no branch left out.
+    pub not_in_scope: u32,
+}
+
+/// The counts of the last program [`translate`] lowered on this thread, if any.
+pub fn guard_left_loads_stats() -> Option<GuardLeftLoads> {
+    lower::guard_left_loads_stats()
+}
+
+/// The route [`emit_forms`] took to the last translation on this thread, for the offline
+/// audit of [`guard_left_loads`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The program as it came in.
+    #[default]
+    Original,
+    /// Each host wave as a wave of its own.
+    LocalWaves,
+    /// A form without the program's early-outs.
+    WithoutEarlyOuts,
+    /// A form without the branches that only skip code no lane is left for.
+    WithoutSkips,
+    /// [`WithoutSkips`](Self::WithoutSkips) with every such skip the code after it cannot
+    /// see left out too.
+    DeepWithoutSkips,
+    /// [`widen`] on the program as it came in.
+    Widen,
+    /// [`widen`] on a form made by an `ir::without_*` call.
+    WidenStripped,
+    /// Console lanes paired two to a host thread.
+    LanePairs,
+    /// The branches around the program's wave-wide values taken by the whole wave.
+    ConsoleBranches,
+    /// Retried after threading separated an unknown register value from its use.
+    Threaded,
+    /// A descriptor joined after a per-lane skip, given each lane's own value.
+    SplitJoins,
+}
+
+/// [`Route`] and what it was taken on.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FormRoute {
+    pub route: Route,
+    /// The route lowered a form made by `ir::without_*` rather than the program as it came in.
+    pub base_stripped: bool,
+    /// That form still has branches left out.
+    pub base_has_left: bool,
+}
+
+thread_local! {
+    /// The route of the last form [`emit_forms`] tried on this thread.
+    static LAST_ROUTE: std::cell::Cell<FormRoute> = const { std::cell::Cell::new(FormRoute {
+        route: Route::Original,
+        base_stripped: false,
+        base_has_left: false,
+    }) };
+}
+
+/// The route [`emit_forms`] took to the last translation on this thread, for the offline
+/// audit of [`guard_left_loads`]: the last form tried, which is the one that translated when
+/// the translation succeeded.
+pub fn last_form_route() -> FormRoute {
+    LAST_ROUTE.with(std::cell::Cell::get)
+}
+
+fn set_route(route: Route, base_stripped: bool, base_has_left: bool) {
+    LAST_ROUTE.with(|r| {
+        r.set(FormRoute {
+            route,
+            base_stripped,
+            base_has_left,
+        })
+    });
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -206,6 +296,40 @@ fn windows_switch(name: &str) -> bool {
         Some("0") => false,
         _ => !on_wine(),
     }
+}
+
+/// `LARP_GUARD_LEFT_LOADS`: a compute program that came from a console wave64 program and is
+/// translated for a host of 32-lane waves, in a form that leaves branches out, loads guarded
+/// buffers and LDS only in the lanes the guard names: `if (guard) { load } else { 0 }`, with
+/// the load inside the branch. Unset or `0` keeps the translation as it was. Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn guard_left_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUARD_LEFT_LOADS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GUARD_LEFT_LOADS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !matches!(v, "" | "0" | "off" | "false" | "no"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`guard_left_loads`] as asked, whatever the environment said.
+    static TEST_GUARD_LEFT_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_guard_left_loads<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = TEST_GUARD_LEFT_LOADS.replace(Some(on));
+    let r = f();
+    TEST_GUARD_LEFT_LOADS.set(was);
+    r
 }
 
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
@@ -797,11 +921,13 @@ fn emit_forms(
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
+        set_route(Route::LocalWaves, false, !st.left.is_empty());
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
     }
+    set_route(Route::Original, false, !st.left.is_empty());
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
@@ -812,12 +938,13 @@ fn emit_forms(
         && native.wave64
         && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
     {
-        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+        for (k, form) in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)].into_iter().enumerate() {
             let Some(p) = form else { continue };
             let Ok(st) = structure::structure(&p) else { continue };
             let Ok(io) = io::raise(&p, native) else { continue };
             let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
-            let again = emit_program(c, native, &p, &st, &io, &res);
+            set_route([Route::WithoutEarlyOuts, Route::WithoutSkips, Route::DeepWithoutSkips][k], true, !st.left.is_empty());
+            let again = lower::with_left_form(true, || emit_program(c, native, &p, &st, &io, &res));
             if again.is_ok() {
                 return again.map(|(shader, _)| shader);
             }
@@ -841,6 +968,7 @@ fn emit_forms(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+            set_route(Route::LanePairs, false, !st.left.is_empty());
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
@@ -871,6 +999,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+            set_route(Route::Widen, false, !st.left.is_empty());
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -882,15 +1011,17 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+            set_route(Route::Widen, false, !st.left.is_empty());
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        for (k, f) in forms.iter().enumerate() {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                set_route([Route::WithoutEarlyOuts, Route::WithoutSkips][k], true, !st.left.is_empty());
+                let again = lower::with_left_form(true, || emit_program(c, native, p, st, io, res));
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
@@ -909,7 +1040,8 @@ fn emit_forms(
                 // lane runs, where the two host waves can exchange.
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
                 if let Some((p, st, io, res)) = &*deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    set_route(Route::DeepWithoutSkips, true, !st.left.is_empty());
+                    let again = lower::with_left_form(true, || emit_program(c, native, p, st, io, res));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -920,6 +1052,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
+                    set_route(Route::ConsoleBranches, false, !st.left.is_empty());
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
@@ -937,6 +1070,7 @@ fn emit_forms(
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
+                set_route(Route::LocalWaves, false, !st.left.is_empty());
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
@@ -946,7 +1080,8 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    set_route(Route::LocalWaves, true, !st.left.is_empty());
+                    let local = lower::with_local_waves(|| lower::with_left_form(true, || emit_program(c, native, p, st, io, res)));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -957,12 +1092,14 @@ fn emit_forms(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    set_route(Route::LocalWaves, true, !st.left.is_empty());
+                    let local = lower::with_local_waves_any(|| lower::with_left_form(true, || emit_program(c, native, p, st, io, res)));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
+            set_route(Route::LocalWaves, false, !st.left.is_empty());
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
                 return local.map(|(shader, _)| shader);
@@ -980,14 +1117,22 @@ fn emit_forms(
         // 32 lanes.
         let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
         let bases = [
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
+            deep.as_ref().map(|f| (&f.0, !f.1.left.is_empty())),
+            forms[1].as_ref().map(|f| (&f.0, !f.1.left.is_empty())),
+            forms[0].as_ref().map(|f| (&f.0, !f.1.left.is_empty())),
+            Some((p, !st.left.is_empty())),
         ];
-        if let Some(base) = bases.into_iter().flatten().next() {
+        if let Some((base, left)) = bases.into_iter().flatten().next() {
             let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+            let stripped = first.is_none();
+            // A form made by `ir::without_*` may not keep its `left` marks
+            // (`stripped_gone` is false): mark it while every round inside `widen` lowers.
+            set_route(
+                if stripped { Route::WidenStripped } else { Route::Widen },
+                stripped,
+                left,
+            );
+            let again = widen_base(!stripped, || widen(c, native, base, false, first));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1026,12 +1171,16 @@ fn emit_forms(
             } else {
                 lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
             };
+            set_route(Route::Widen, false, !st.left.is_empty());
             let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
-                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                Err(_) => {
+                    set_route(Route::SplitJoins, false, !st.left.is_empty());
+                    lower::with_split_joins(|| emit_program(c, native, p, st, io, res))
+                }
             }
         }
         other => other,
@@ -1050,10 +1199,12 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    set_route(Route::Threaded, false, !st.left.is_empty());
     match emit_program(c, native, &p, &st, &io, &res) {
         // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
         // no translation)
         Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            set_route(Route::SplitJoins, false, !st.left.is_empty());
             lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
         }
         r => r,
@@ -1065,6 +1216,17 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`widen`] on the program as it is (`base_is_program`), or on a form made by
+/// `ir::without_*`, whose `left` marks may not be kept: every round inside `widen` lowers as
+/// a left form.
+fn widen_base<R>(base_is_program: bool, f: impl FnOnce() -> R) -> R {
+    if base_is_program {
+        f()
+    } else {
+        lower::with_left_form(true, f)
+    }
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1177,6 +1339,17 @@ fn widen_with(
             return r;
         }
         wide.extend(more);
+    }
+}
+
+#[cfg(test)]
+mod widen_base_tests {
+    use super::*;
+
+    #[test]
+    fn a_stripped_widen_base_is_lowered_as_a_left_form() {
+        assert!(!widen_base(true, lower::left_form), "the program as it is is not marked");
+        assert!(widen_base(false, lower::left_form), "a form made by ir::without_* is marked");
     }
 }
 
@@ -1315,6 +1488,7 @@ fn emit_program(
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_buffer_reads(by_hash::idle_buffer_reads(c), || lower::lower(&parts))
     })?;
+    lower::remember_guard_left_loads(l.guard_left_loads);
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

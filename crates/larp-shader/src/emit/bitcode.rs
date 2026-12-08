@@ -1736,13 +1736,27 @@ impl Writer {
 
 #[cfg(test)]
 #[derive(Debug, Clone)]
+pub(crate) struct FinishedBlock {
+    pub phis: Vec<usize>,
+    pub body: Vec<usize>,
+    pub term: Option<Term>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
 pub(crate) struct Finished {
     /// The optimized module's instructions, in value order ([`V::Inst`]).
     pub ops: Vec<(Op, Ty)>,
+    /// The module's blocks, for the live-CFG checks of the guarded-read tests.
+    pub blocks: Vec<FinishedBlock>,
+    /// The block each instruction is in.
+    pub block_of: Vec<Option<usize>>,
     /// Each constant's integer value ([`V::Const`]), `None` for other kinds.
     pub ints: Vec<Option<i64>>,
     /// Each function's name ([`Op::Call`]'s first field).
     pub funcs: Vec<String>,
+    /// Each global's name and address space (3: thread-group shared memory).
+    pub globals: Vec<(String, u32)>,
     /// Instructions present in the emitted DXIL (indexed by [`V::Inst`], all of `ops`).
     pub live: Vec<bool>,
     /// The live instructions' ids, ascending.
@@ -1758,14 +1772,33 @@ thread_local! {
 #[cfg(test)]
 impl Module {
     pub(crate) fn finished(&self) -> Finished {
+        let mut block_of = vec![None; self.insts.len()];
+        let blocks: Vec<FinishedBlock> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(b, block)| {
+                for &i in block.phis.iter().chain(&block.body) {
+                    block_of[i as usize] = Some(b);
+                }
+                FinishedBlock {
+                    phis: block.phis.iter().map(|&i| i as usize).collect(),
+                    body: block.body.iter().map(|&i| i as usize).collect(),
+                    term: block.term,
+                }
+            })
+            .collect();
         let mut finished = Finished {
             ops: self.insts.iter().map(|i| (i.op.clone(), i.ty)).collect(),
+            blocks,
+            block_of,
             ints: self
                 .consts
                 .iter()
                 .map(|(_, c)| if let Const::Int(x) = c { Some(*x) } else { None })
                 .collect(),
             funcs: self.funcs.iter().map(|f| f.name.clone()).collect(),
+            globals: self.globals.iter().map(|g| (g.name.clone(), g.space)).collect(),
             live: {
                 // What `write` lays out: the reachable blocks in layout order, every body
                 // instruction, and the phis its own liveness pass keeps.

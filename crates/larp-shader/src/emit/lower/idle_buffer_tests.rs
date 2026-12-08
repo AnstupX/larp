@@ -4,7 +4,7 @@
 
 use super::take_idle_zeros;
 use super::with_idle_buffer_reads;
-use crate::emit::bitcode::{Bin, Finished, Op, V, take_finished};
+use crate::emit::bitcode::{Bin, Finished, Op, Term, V, take_finished};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -683,4 +683,648 @@ fn idle_buffer_reads_raii_restores_on_nesting_error_and_panic() {
         assert!(idle_buffer_reads_on());
     });
     assert!(!idle_buffer_reads_on());
+
+
+}
+
+// ---- `LARP_GUARD_LEFT_LOADS`: a real per-lane branch around left-out reads ----
+
+const fn s_cbranch_execz(skip: u32) -> u32 {
+    0xBF80_0000 | 8 << 16 | skip
+}
+
+const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+    0xBE80_0000 | sdst << 16 | 0x24 << 8 | 106
+}
+
+const fn s_or_exec64(s: u32) -> u32 {
+    0x8000_0000 | 0x11 << 23 | 126 << 16 | s << 8 | 126
+}
+
+/// DS `ds_read2_b32 vdst, vaddr` at offsets 0/4.
+const fn ds_read2_b32(vdst: u8, vaddr: u8) -> [u32; 2] {
+    [0xD8DC_0000, (vdst as u32) << 24 | vaddr as u32]
+}
+
+/// DS `ds_read_b32 vdst, vaddr` at offset 0, as `defrag_scan` words it.
+const fn ds_read_b32(vdst: u8, vaddr: u8) -> [u32; 2] {
+    [0xD8D8_0000, (vdst as u32) << 24 | vaddr as u32]
+}
+
+/// SOPP `s_branch` and `s_cbranch_scc1`, relative in dwords.
+const fn s_branch(rel: i16) -> u32 {
+    0xBF82_0000 | (rel as u16) as u32
+}
+
+const fn s_cbranch_scc1(rel: i16) -> u32 {
+    0xBF85_0000 | (rel as u16) as u32
+}
+
+/// Like [`guarded_exec_skip`], but the descriptor in `s[8:11]` is joined from two
+/// tables by a uniform if/else before the load.
+fn guarded_desc_phi(load: [u32; 2]) -> Vec<u32> {
+    let mut body = vec![
+        vop1(0x001, 5, 129),
+        v_cmp_eq_v0(0),
+        s_and_saveexec_vcc64(20),
+        s_cbranch_execz(9),
+        s_cmp_eq_u32(0, 1),
+        s_cbranch_scc1(3),
+    ];
+    body.extend_from_slice(&s_load_dwordx4(8, 4));
+    body.push(s_branch(2));
+    body.extend_from_slice(&s_load_dwordx4(8, 6));
+    body.extend_from_slice(&load);
+    body.push(s_or_exec64(20));
+    body
+}
+
+/// A wave64 compute program with a per-lane EXECZ skip and a raw buffer load in the
+/// region the skip guards. Lowered from the `without_skips` form, as `emit` does.
+fn guarded_exec_skip(load: impl AsRef<[u32]>) -> Vec<u32> {
+    guarded_exec_skip_parts(&[], load)
+}
+
+/// [`guarded_exec_skip`] with instructions before the skip (outside the left region).
+fn guarded_exec_skip_parts(before: &[u32], load: impl AsRef<[u32]>) -> Vec<u32> {
+    let load = load.as_ref();
+    let mut body = before.to_vec();
+    body.extend_from_slice(&[
+        vop1(0x001, 5, 129),
+        v_cmp_eq_v0(0),
+        s_and_saveexec_vcc64(20),
+        s_cbranch_execz(load.len() as u32),
+    ]);
+    body.extend_from_slice(load);
+    body.push(s_or_exec64(20));
+    body
+}
+
+const fn s_add_u32(sdst: u8, src0: u8, src1: u8) -> u32 {
+    0x8000_0000 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+}
+
+/// [`guarded_exec_skip`] that writes `load`'s result to `dst`, keeps `42` in `dst` where the
+/// guard is false, and stores `dst` (through `v0`) at the end of the program.
+fn guarded_old_value(load: impl AsRef<[u32]>, dst: u8) -> Vec<u32> {
+    let load = load.as_ref();
+    let mut body = vec![
+        vop1(0x001, dst.into(), 128 + 42),
+        vop1(0x001, 5, 129),
+        v_cmp_eq_v0(0),
+        s_and_saveexec_vcc64(20),
+        s_cbranch_execz(load.len() as u32),
+    ];
+    body.extend_from_slice(load);
+    body.push(s_or_exec64(20));
+    body.push(vop1(0x001, 0, 256 + u16::from(dst)));
+    body
+}
+
+/// A data load found by [`guarded_load`]: the guard's true edge dominates its block, its
+/// result joins zero, and a select keeps `old` where the guard is false.
+#[derive(Debug, Clone, Copy)]
+struct GuardedLoad {
+    load: usize,
+    load_block: usize,
+    then_block: usize,
+    guard: V,
+    select: usize,
+    phi_zero: bool,
+}
+
+fn const_int_of(f: &Finished, v: V) -> Option<i64> {
+    let V::Const(c) = v else { return None };
+    f.ints.get(c as usize).copied().flatten()
+}
+
+fn op_values(op: &Op) -> Vec<V> {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Select(_, a, b) => vec![*a, *b],
+        Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => vec![*a],
+        Op::Call(_, args) => args.clone(),
+        Op::Phi(args) => args.iter().map(|&(v, _)| v).collect(),
+        Op::Gep(_, base, index) => {
+            let mut v = vec![*base];
+            v.extend(index);
+            v
+        }
+        Op::Store(p, x) | Op::AtomicRmw(_, p, x) => vec![*p, *x],
+        Op::CmpXchg(p, a, b) => vec![*p, *a, *b],
+    }
+}
+
+/// Every instruction reachable through `value`'s operands.
+fn value_cone(f: &Finished, value: V) -> Vec<usize> {
+    let mut seen = vec![false; f.ops.len()];
+    let mut out = Vec::new();
+    let mut work = vec![value];
+    while let Some(v) = work.pop() {
+        let V::Inst(i) = v else { continue };
+        let i = i as usize;
+        if i >= seen.len() || seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        out.push(i);
+        work.extend(op_values(&f.ops[i].0));
+    }
+    out
+}
+
+/// Whether `v` depends on the thread's lane (`threadIdInGroup`/`flattenedThreadIdInGroup`).
+fn traces_to_thread_id(f: &Finished, v: V) -> bool {
+    fn go(f: &Finished, v: V, seen: &mut [bool], depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let V::Inst(i) = v else { return false };
+        let i = i as usize;
+        if i >= seen.len() || seen[i] {
+            return false;
+        }
+        seen[i] = true;
+        match &f.ops[i].0 {
+            Op::Call(fid, _) => f.funcs.get(*fid as usize).is_some_and(|n| {
+                n.contains("threadIdInGroup") || n.contains("flattenedThreadIdInGroup")
+            }),
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                go(f, *a, seen, depth + 1) || go(f, *b, seen, depth + 1)
+            }
+            Op::Cast(_, a) | Op::Extract(a, _) => go(f, *a, seen, depth + 1),
+            Op::Select(c, a, b) => {
+                go(f, *c, seen, depth + 1)
+                    || go(f, *a, seen, depth + 1)
+                    || go(f, *b, seen, depth + 1)
+            }
+            Op::Phi(args) => args.iter().any(|&(v, _)| go(f, v, seen, depth + 1)),
+            _ => false,
+        }
+    }
+    go(f, v, &mut vec![false; f.ops.len()], 0)
+}
+
+fn block_reaches(f: &Finished, from: usize, to: usize) -> bool {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work = vec![from];
+    while let Some(b) = work.pop() {
+        if b == to {
+            return true;
+        }
+        if seen[b] {
+            continue;
+        }
+        seen[b] = true;
+        match f.blocks[b].term {
+            Some(Term::Br(x)) => work.push(x),
+            Some(Term::CondBr(_, x, y)) => {
+                work.push(x);
+                work.push(y);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `dom[b]`: the blocks that dominate `b` (entry `0`).
+fn dominators(f: &Finished) -> Vec<Vec<bool>> {
+    let n = f.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    for (b, block) in f.blocks.iter().enumerate() {
+        match block.term {
+            Some(Term::Br(t)) => preds[t].push(b),
+            Some(Term::CondBr(_, t, e)) => {
+                preds[t].push(b);
+                preds[e].push(b);
+            }
+            _ => {}
+        }
+    }
+    let mut dom = vec![vec![true; n]; n];
+    dom[0] = vec![false; n];
+    dom[0][0] = true;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut new = vec![true; n];
+            for &p in &preds[b] {
+                for k in 0..n {
+                    new[k] &= dom[p][k];
+                }
+            }
+            new[b] = true;
+            if new != dom[b] {
+                dom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn is_lds_ptr(f: &Finished, v: V, seen: &mut [bool]) -> bool {
+    match v {
+        V::Global(g) => f.globals.get(g as usize).is_some_and(|(_, space)| *space == 3),
+        V::Inst(i) => {
+            let i = i as usize;
+            if i >= seen.len() || seen[i] {
+                return false;
+            }
+            seen[i] = true;
+            match &f.ops[i].0 {
+                Op::Gep(_, base, _) => is_lds_ptr(f, *base, seen),
+                Op::Phi(args) => args.iter().any(|&(v, _)| is_lds_ptr(f, v, seen)),
+                Op::Select(_, a, b) => is_lds_ptr(f, *a, seen) || is_lds_ptr(f, *b, seen),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_data_load(f: &Finished, i: usize) -> bool {
+    match &f.ops[i].0 {
+        Op::Call(fid, _) => f.funcs.get(*fid as usize).is_some_and(|n| {
+            n.starts_with("dx.op.rawBufferLoad") || n.starts_with("dx.op.bufferLoad")
+        }),
+        Op::Load(p) => is_lds_ptr(f, *p, &mut vec![false; f.ops.len()]),
+        _ => false,
+    }
+}
+
+/// The data loads `v` is made of (through extracts, casts and joins), not every load its
+/// guard or address might share.
+fn loads_of(f: &Finished, v: V, seen: &mut [bool], out: &mut Vec<usize>) {
+    let V::Inst(i) = v else { return };
+    let i = i as usize;
+    if i >= seen.len() || seen[i] {
+        return;
+    }
+    seen[i] = true;
+    if is_data_load(f, i) {
+        out.push(i);
+        return;
+    }
+    match &f.ops[i].0 {
+        Op::Extract(a, _) | Op::Cast(_, a) => loads_of(f, *a, seen, out),
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Select(_, a, b) => {
+            loads_of(f, *a, seen, out);
+            loads_of(f, *b, seen, out);
+        }
+        Op::Phi(args) => {
+            for &(v, _) in args {
+                loads_of(f, v, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The load `value` carries under `if (guard) { load } else { 0 }`, with `old` kept where the
+/// guard is false: the select's false value is the constant `old`, the guard traces to the
+/// thread id, and the `CondBr` on that guard has a true edge that dominates the load's block.
+fn guarded_load(f: &Finished, value: V, old: i64) -> Result<GuardedLoad, String> {
+    let dom = dominators(f);
+    let cone = value_cone(f, value);
+    for &select in &cone {
+        let Op::Select(guard, yes, no) = &f.ops[select].0 else { continue };
+        if const_int_of(f, *no) != Some(old) || !traces_to_thread_id(f, *guard) {
+            continue;
+        }
+        let yes_cone = value_cone(f, *yes);
+        let phi_zero = yes_cone.iter().any(|&i| match &f.ops[i].0 {
+            Op::Phi(args) => args.iter().any(|&(v, _)| const_int_of(f, v) == Some(0)),
+            _ => false,
+        });
+        if !phi_zero {
+            continue;
+        }
+        let mut loads = Vec::new();
+        let mut seen = vec![false; f.ops.len()];
+        for &i in &yes_cone {
+            if let Op::Phi(args) = &f.ops[i].0 {
+                for &(v, _) in args {
+                    if const_int_of(f, v) != Some(0) {
+                        loads_of(f, v, &mut seen, &mut loads);
+                    }
+                }
+            }
+        }
+        if loads.is_empty() {
+            loads_of(f, *yes, &mut seen, &mut loads);
+        }
+        for &load in &loads {
+            let Some(load_block) = f.block_of[load] else { continue };
+            for block in &f.blocks {
+                let Some(Term::CondBr(cond, then, otherwise)) = block.term else { continue };
+                if cond != *guard
+                    || load_block == 0
+                    || !dom[load_block][then]
+                    || block_reaches(f, otherwise, load_block)
+                {
+                    continue;
+                }
+                return Ok(GuardedLoad {
+                    load,
+                    load_block,
+                    then_block: then,
+                    guard: *guard,
+                    select,
+                    phi_zero,
+                });
+            }
+        }
+    }
+    Err("no select/phi/load dominated by its thread-id guard".into())
+}
+
+/// The last store's data value and the [`guarded_load`] it carries, with `old` kept.
+fn guarded_store(f: &Finished, old: i64) -> Result<(V, GuardedLoad), String> {
+    for &i in &f.live_insts {
+        let Op::Call(fid, args) = &f.ops[i].0 else { continue };
+        let Some(name) = f.funcs.get(*fid as usize) else { continue };
+        if !(name.starts_with("dx.op.rawBufferStore") || name.starts_with("dx.op.bufferStore")) {
+            continue;
+        }
+        for &arg in args {
+            if let Ok(found) = guarded_load(f, arg, old) {
+                return Ok((arg, found));
+            }
+        }
+    }
+    Err("no guarded store".into())
+}
+
+/// [`lower_cs`] for a console wave64 program on a 32-lane host, from the `without_skips`
+/// form, with `LARP_GUARD_LEFT_LOADS` on or off.
+fn lower_wave64_left(body: &[u32], kind: ResourceType, on: bool) -> Result<super::Lowered, String> {
+    let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&s_load_dwordx4(12, 6));
+    words.extend_from_slice(body);
+    words.extend_from_slice(&buffer_store_dword(0, 12, 0));
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 },
+        ],
+        used: vec![
+            UsedResource { kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 2 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (8 << 1) | (1 << 15), threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
+    let q = crate::ir::with_gone(true, || crate::ir::without_skips(&p, false))
+        .ok_or("no without_skips form")?;
+    let mut st = structure::structure(&q).map_err(|e| e.to_string())?;
+    assert!(!st.left.is_empty(), "the form has a branch left out");
+    let res = resource::track(&q, &native.layout, native.stage, Some(&st)).map_err(|e| e.to_string())?;
+    let stage_io = io::raise(&q, &native).map_err(|e| e.to_string())?;
+    let was = super::TEST_HOST_WAVE32.replace(Some(true));
+    let r = crate::emit::with_guard_left_loads(on, || {
+        super::lower(&super::Parts {
+            native: &native,
+            p: &q,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    super::TEST_HOST_WAVE32.set(was);
+    r.map_err(|e| e.to_string())
+}
+
+#[test]
+fn guard_left_loads_wraps_a_left_out_buffer_read_in_a_branch() {
+    let mut raw = mubuf(0x0C, 6, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    let lowered =
+        lower_wave64_left(&guarded_old_value(&raw, 6), ResourceType::Srv, true).expect("lower");
+    assert!(lowered.guard_left_loads.protected >= 1, "{:?}", lowered.guard_left_loads);
+    let f = take_finished().expect("Shader::finish recorded its module");
+    let (_, found) = guarded_store(&f, 42).expect("a store carries the guarded load");
+    assert!(
+        matches!(&f.ops[found.load].0, Op::Call(fid, _)
+            if f.funcs.get(*fid as usize).is_some_and(|n| n.starts_with("dx.op.rawBufferLoad"))),
+        "the guarded load is the raw buffer load, not a descriptor lookup"
+    );
+    assert!(found.phi_zero, "the join has a zero phi");
+    assert_ne!(found.load_block, 0, "the load is not in the entry block");
+    assert!(block_reaches(&f, found.then_block, found.load_block), "the true edge leads to the load");
+    let Op::Select(guard, _, no) = &f.ops[found.select].0 else { panic!("a select") };
+    assert!(traces_to_thread_id(&f, *guard), "the guard is the lane's");
+    assert_eq!(found.guard, *guard);
+    assert_eq!(const_int_of(&f, *no), Some(42), "an inactive lane keeps its old VGPR");
+
+    // A load moved before the branch (the entry block) must be rejected by the checker.
+    let mut moved = f.clone();
+    moved.blocks[found.load_block].body.retain(|&i| i != found.load);
+    moved.blocks[0].body.push(found.load);
+    moved.block_of[found.load] = Some(0);
+    assert!(guarded_store(&moved, 42).is_err(), "a load before its guard passes");
+
+    // A select whose predicate is not the guarded branch's lane test must be rejected too.
+    let zero = f.ints.iter().position(|v| *v == Some(0)).expect("a zero constant") as u32;
+    let mut unrelated = f.clone();
+    let (yes, no) = match &unrelated.ops[found.select].0 {
+        Op::Select(_, a, b) => (*a, *b),
+        _ => unreachable!(),
+    };
+    unrelated.ops[found.select].0 = Op::Select(V::Const(zero), yes, no);
+    assert!(guarded_store(&unrelated, 42).is_err(), "an unrelated predicate passes");
+}
+
+#[test]
+fn guard_left_loads_off_keeps_the_old_read() {
+    let mut raw = mubuf(0x0C, 0, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    let off = lower_wave64_left(&guarded_exec_skip(&raw), ResourceType::Srv, false).expect("lower");
+    let on = lower_wave64_left(&guarded_exec_skip(&raw), ResourceType::Srv, true).expect("lower");
+    assert_eq!(off.guard_left_loads.protected, 0);
+    assert!(on.guard_left_loads.protected >= 1);
+    assert_ne!(on.dxil, off.dxil, "the mode changes the emitted DXIL");
+}
+
+/// Asserts the mode puts `body`'s buffer read behind a branch and changes the DXIL.
+fn assert_guard_left_buffer(body: &[u32], kind: ResourceType) {
+    let on = lower_wave64_left(body, kind, true).expect("lower");
+    assert!(on.guard_left_loads.protected >= 1, "{:?}", on.guard_left_loads);
+    let off = lower_wave64_left(body, kind, false).expect("lower");
+    assert_eq!(off.guard_left_loads.protected, 0);
+    assert_ne!(on.dxil, off.dxil);
+}
+
+#[test]
+fn guard_left_loads_wraps_narrow_b8_and_b16_reads() {
+    let mut b8 = mubuf(0x08, 0, 5, 8, false, 0);
+    b8[0] |= 1 << 12;
+    assert_guard_left_buffer(&guarded_exec_skip(&b8), ResourceType::Srv);
+    let mut b16 = mubuf(0x0A, 0, 5, 8, false, 0);
+    b16[0] |= 1 << 12;
+    assert_guard_left_buffer(&guarded_exec_skip(&b16), ResourceType::Srv);
+}
+
+#[test]
+fn guard_left_loads_wraps_format_and_typed_reads() {
+    assert_guard_left_buffer(&guarded_exec_skip(mtbuf(0, 0, 8, 1)), ResourceType::Srv);
+    assert_guard_left_buffer(
+        &guarded_exec_skip(mubuf(0x03, 0, 5, 8, true, 0)),
+        ResourceType::Srv,
+    );
+}
+
+#[test]
+fn guard_left_loads_wraps_a_vector_cbv_read() {
+    let mut raw = mubuf(0x0C, 0, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    assert_guard_left_buffer(&guarded_exec_skip(&raw), ResourceType::Cbv);
+}
+
+#[test]
+fn guard_left_loads_leaves_atomics_and_swizzles_alone() {
+    let atomic = mubuf(0x32, 0, 5, 8, false, 0);
+    let a = lower_wave64_left(&guarded_exec_skip(&atomic), ResourceType::Uav, true).expect("lower");
+    assert_eq!(a.guard_left_loads.protected, 0, "{:?}", a.guard_left_loads);
+    let swizzle = [0xD8D4_0000, 1];
+    let s = lower_wave64_left(&guarded_exec_skip(&swizzle), ResourceType::Srv, true).expect("lower");
+    assert_eq!(s.guard_left_loads.protected, 0, "{:?}", s.guard_left_loads);
+}
+
+#[test]
+fn guard_left_loads_leaves_stores_alone() {
+    let mut store = mubuf(0x1C, 1, 5, 8, false, 0);
+    store[0] |= 1 << 12;
+    let s = lower_wave64_left(&guarded_exec_skip(&store), ResourceType::Uav, true).expect("lower");
+    assert_eq!(s.guard_left_loads.protected, 0, "{:?}", s.guard_left_loads);
+}
+
+#[test]
+fn guard_left_loads_wraps_a_left_out_lds_read() {
+    let off = lower_wave64_left(&guarded_old_value(ds_read_b32(6, 1), 6), ResourceType::Srv, false)
+        .expect("lower");
+    assert_eq!(off.guard_left_loads.protected, 0);
+    let lowered = lower_wave64_left(&guarded_old_value(ds_read_b32(6, 1), 6), ResourceType::Srv, true)
+        .expect("lower");
+    assert!(lowered.guard_left_loads.protected >= 1, "{:?}", lowered.guard_left_loads);
+    assert_ne!(lowered.dxil, off.dxil, "the mode changes the emitted DXIL");
+
+    let f = take_finished().expect("Shader::finish recorded its module");
+    let (_, found) = guarded_store(&f, 42).expect("a store carries the guarded LDS read");
+    let Op::Load(ptr) = &f.ops[found.load].0 else { panic!("an LDS load") };
+    assert!(is_lds_ptr(&f, *ptr, &mut vec![false; f.ops.len()]), "the load is from group memory");
+    assert!(found.phi_zero, "the join has a zero phi");
+    let Op::Select(guard, _, no) = &f.ops[found.select].0 else { panic!("a select") };
+    assert!(traces_to_thread_id(&f, *guard));
+    assert_eq!(const_int_of(&f, *no), Some(42), "an inactive lane keeps its old VGPR");
+}
+
+#[test]
+fn guard_left_loads_wraps_a_left_out_lds_read2() {
+    let lowered =
+        lower_wave64_left(&guarded_old_value(ds_read2_b32(6, 1), 6), ResourceType::Srv, true)
+            .expect("lower");
+    assert!(lowered.guard_left_loads.protected >= 1, "{:?}", lowered.guard_left_loads);
+    let f = take_finished().expect("Shader::finish recorded its module");
+    let (_, found) = guarded_store(&f, 42).expect("a store carries the guarded LDS pair");
+    let Op::Load(ptr) = &f.ops[found.load].0 else { panic!("an LDS load") };
+    assert!(is_lds_ptr(&f, *ptr, &mut vec![false; f.ops.len()]));
+    assert!(found.phi_zero);
+    let Op::Select(guard, _, no) = &f.ops[found.select].0 else { panic!("a select") };
+    assert!(traces_to_thread_id(&f, *guard));
+    assert_eq!(const_int_of(&f, *no), Some(42));
+}
+
+#[test]
+#[ignore = "needs DXC"]
+fn final_guard_left_buffer_keeps_the_old_vgpr() {
+    let mut raw = mubuf(0x0C, 6, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    let lowered = lower_wave64_left(&guarded_old_value(&raw, 6), ResourceType::Srv, true).expect("lower");
+    let text = disasm(&lowered.dxil);
+    assert!(text.contains("threadIdInGroup"), "the guard is per lane:\n{text}");
+    assert!(text.contains(", i32 42"), "the inactive lane keeps 42:\n{text}");
+    assert!(text.contains("rawBufferStore") || text.contains("bufferStore"), "the store:\n{text}");
+    assert!(text.contains("br i1"), "the load's branch:\n{text}");
+}
+
+#[test]
+#[ignore = "needs DXC"]
+fn final_guard_left_lds_keeps_the_old_vgpr() {
+    for body in [guarded_old_value(ds_read_b32(6, 1), 6), guarded_old_value(ds_read2_b32(6, 1), 6)] {
+        let lowered = lower_wave64_left(&body, ResourceType::Srv, true).expect("lower");
+        let text = disasm(&lowered.dxil);
+        assert!(text.contains("addrspace(3)"), "group memory:\n{text}");
+        assert!(text.contains(", i32 42"), "the inactive lane keeps 42:\n{text}");
+        assert!(text.contains("br i1"), "the load's branch:\n{text}");
+    }
+}
+
+#[test]
+fn guard_left_loads_leaves_a_descriptor_phi_unprotected() {
+    let mut raw = mubuf(0x0C, 0, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    let lowered = lower_wave64_left(&guarded_desc_phi(raw), ResourceType::Srv, true).expect("lower");
+    assert_eq!(lowered.guard_left_loads.protected, 0, "{:?}", lowered.guard_left_loads);
+    assert_eq!(lowered.guard_left_loads.descriptor_phi, 1, "{:?}", lowered.guard_left_loads);
+}
+
+#[test]
+fn guard_left_loads_leaves_uncovered_loads_alone() {
+    let mut outside = mubuf(0x0C, 6, 5, 8, false, 0);
+    outside[0] |= 1 << 12;
+    let mut inside = mubuf(0x0C, 0, 5, 8, false, 0);
+    inside[0] |= 1 << 12;
+    let lowered = lower_wave64_left(
+        &guarded_exec_skip_parts(&outside, &inside),
+        ResourceType::Srv,
+        true,
+    )
+    .expect("lower");
+    assert!(lowered.guard_left_loads.guard_none >= 1, "{:?}", lowered.guard_left_loads);
+    assert!(lowered.guard_left_loads.protected >= 1, "{:?}", lowered.guard_left_loads);
+}
+
+#[test]
+fn guard_left_loads_protects_a_read_in_a_loop() {
+    let mut raw = mubuf(0x0C, 6, 5, 8, false, 0);
+    raw[0] |= 1 << 12;
+    let mut body = vec![s_mov_b32(5, 0)];
+    let start = body.len();
+    body.extend(guarded_old_value(&raw, 6));
+    body.push(s_add_u32(5, 5, 129));
+    body.push(s_cmp_eq_u32(5, 130));
+    let rel = -((body.len() - start + 1) as i16);
+    body.push(s_cbranch_scc0(rel));
+    let lowered = lower_wave64_left(&body, ResourceType::Srv, true).expect("lower");
+    assert!(lowered.guard_left_loads.protected >= 1, "{:?}", lowered.guard_left_loads);
+}
+
+#[test]
+fn guard_left_loads_protects_repeated_reads_of_one_handle() {
+    let mut first = mubuf(0x0C, 6, 5, 8, false, 0);
+    first[0] |= 1 << 12;
+    let mut second = mubuf(0x0C, 6, 5, 8, false, 4);
+    second[0] |= 1 << 12;
+    let mut load = Vec::new();
+    load.extend_from_slice(&first);
+    load.extend_from_slice(&second);
+    let lowered = lower_wave64_left(&guarded_old_value(&load, 6), ResourceType::Srv, true)
+        .expect("lower");
+    assert!(lowered.guard_left_loads.protected >= 2, "{:?}", lowered.guard_left_loads);
 }

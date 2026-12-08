@@ -84,6 +84,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// [`super::guard_left_loads`] sites of this lowering.
+    pub guard_left_loads: super::GuardLeftLoads,
 }
 
 pub(crate) struct Parts<'a> {
@@ -494,6 +496,26 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// One guarded read being lowered inside `if (guard) { ... }`: where the branch starts,
+/// the zero its results take when the guard is false, and the raw results waiting for the
+/// join's phis.
+struct BranchCapture {
+    at: (usize, usize),
+    zero: V,
+    writes: Vec<(Reg, V)>,
+}
+
+/// What a buffer read's descriptor needs before its load can move into `if (guard)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferBranch {
+    /// A loaded, built or constant descriptor: its lookup can be lowered inside the branch.
+    Safe,
+    /// A descriptor joined by control flow or read per lane ([`Lower::descriptor_phi`]).
+    DescriptorPhi,
+    /// A waterfall descriptor: a wave-collective form.
+    Collective,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -735,6 +757,13 @@ struct Lower<'a> {
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
     live_guards: HashMap<(usize, V), V>,
+    /// `LARP_GUARD_LEFT_LOADS` applies to this program and actual form: a Cs program from a
+    /// console wave64 form translated for a host of 32-lane waves, with branches left out.
+    guard_left_loads: bool,
+    /// The guarded read being lowered, if any.
+    protected: Option<BranchCapture>,
+    /// Counts for the offline audit.
+    guard_left_stats: super::GuardLeftLoads,
     /// The round mode of 16-bit float results (MODE bits 3:2) each IR block starts with, and
     /// the one in force at the instruction being lowered ([`round16`]).
     round16: &'a [Option<u8>],
@@ -2446,6 +2475,29 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
     nvidia && stage != HwStage::Cs
 }
 
+thread_local! {
+    /// Set by [`with_left_form`] while a form made by `ir::without_*` is lowered.
+    static LEFT_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` while lowering a form that leaves branches out (even where the form's marks are
+/// not kept because `stripped_gone` is false). Restores the previous flag on the way out.
+#[cfg(test)]
+pub(super) fn left_form() -> bool {
+    LEFT_FORM.with(std::cell::Cell::get)
+}
+
+pub(super) fn with_left_form<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEFT_FORM.set(self.0);
+        }
+    }
+    let _restore = Restore(LEFT_FORM.replace(on));
+    f()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2456,6 +2508,20 @@ pub fn set_host_max_wave(lanes: u32) {
 thread_local! {
     /// How many idles [`Lower::idle_zero`] turned into byte 0 on this thread, for tests.
     static IDLE_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The guard-left-load counts of the last program emitted on this thread.
+    static LAST_GUARD_LEFT_STATS: std::cell::Cell<Option<super::GuardLeftLoads>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn guard_left_loads_stats() -> Option<super::GuardLeftLoads> {
+    LAST_GUARD_LEFT_STATS.with(std::cell::Cell::get)
+}
+
+pub(super) fn remember_guard_left_loads(stats: super::GuardLeftLoads) {
+    LAST_GUARD_LEFT_STATS.set(Some(stats));
 }
 
 /// How many idles [`Lower::idle_zero`] has turned into byte 0 on this thread since the last
@@ -3233,6 +3299,12 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let left_form = LEFT_FORM.with(std::cell::Cell::get);
+        let guard_left_loads = super::guard_left_loads()
+            && x.native.stage == HwStage::Cs
+            && x.native.wave64
+            && host_uses_wave32()
+            && (left_form || !x.st.left.is_empty());
         Lower {
             s,
             x,
@@ -3348,6 +3420,9 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
+            guard_left_loads,
+            protected: None,
+            guard_left_stats: super::GuardLeftLoads::default(),
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
@@ -4162,6 +4237,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            guard_left_loads: self.guard_left_stats,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -6530,6 +6606,12 @@ impl<'a> Lower<'a> {
 
     /// Writes VGPR `reg` (or the SGPR of a lane read), under `guard`.
     fn write(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // Inside `if (guard) { load }` the result waits for the join, where it becomes a
+        // phi with zero and is written under the guard (preserving inactive lanes' VGPRs).
+        if let Some(protected) = self.protected.as_mut() {
+            protected.writes.push((reg, x));
+            return;
+        }
         let x = match (Self::sdwa_dst(inst), reg) {
             (Some((sel, unused)), Reg::V(_)) => self.place_bits(inst, reg, x, sel, unused),
             _ => x,
@@ -6681,6 +6763,51 @@ impl<'a> Lower<'a> {
             _ => return Err("a result without a register"),
         }
         Ok(())
+    }
+
+    /// Whether `inst` is a buffer load (including typed and format loads).
+    fn is_buffer_read(inst: &Inst) -> bool {
+        let name = inst.name();
+        !name.starts_with("buffer_gl")
+            && (name.starts_with("buffer_load") || name.starts_with("tbuffer_load"))
+    }
+
+    /// Whether the buffer descriptor at `(b, i)` can be computed inside a narrow branch.
+    fn buffer_branch_source(&self, b: usize, i: usize) -> BufferBranch {
+        let Some(src) = self.descriptors.get(&((b, i), false)).copied() else {
+            return BufferBranch::DescriptorPhi;
+        };
+        match src {
+            Source::Loaded { load, .. } if self.x.res.waterfall.loads.contains(load) => {
+                BufferBranch::Collective
+            }
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => BufferBranch::Safe,
+            Source::Phi { .. } | Source::Select { .. } | Source::Fetched { .. }
+            | Source::Lanes { .. } | Source::LanePhi { .. } => BufferBranch::DescriptorPhi,
+        }
+    }
+
+    /// Lowers `body` inside `if (guard) { ... }`: its result writes are captured, joined as
+    /// `phi(loaded, 0)`, and written under `guard` so inactive lanes keep their VGPRs.
+    fn protected_read(
+        &mut self,
+        inst: &Inst,
+        guard: V,
+        body: impl FnOnce(&mut Self) -> Result<(), Why>,
+    ) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        let at = self.begin_guarded(Some(guard)).expect("a protected read has a guard");
+        self.protected = Some(BranchCapture { at, zero, writes: Vec::new() });
+        let result = body(self);
+        let capture = self.protected.take().expect("protected read capture");
+        let values: Vec<(V, V)> = capture.writes.iter().map(|&(_, x)| (x, capture.zero)).collect();
+        let phis = self.end_guarded(Some(capture.at), &values);
+        if result.is_ok() {
+            for ((reg, _), phi) in capture.writes.into_iter().zip(phis) {
+                self.write(inst, reg, phi, Some(guard));
+            }
+        }
+        result
     }
 
     /// Starts code only the lanes where `guard` holds run (a store under a
@@ -7362,6 +7489,29 @@ impl<'a> Lower<'a> {
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        if !self.guard_left_loads
+            && self.x.native.stage == HwStage::Cs
+            && self.x.native.wave64
+            && host_uses_wave32()
+            && inst.name().starts_with("ds_read")
+        {
+            self.guard_left_stats.not_in_scope += 1;
+        }
+        if self.guard_left_loads && inst.name().starts_with("ds_read") {
+            match guard {
+                None => self.guard_left_stats.guard_none += 1,
+                Some(g) => {
+                    self.guard_left_stats.protected += 1;
+                    return self.protected_read(inst, g, |l| l.ds_body(inst, b, i, None));
+                }
+            }
+        }
+        self.ds_body(inst, b, i, guard)
+    }
+
+    /// [`Self::ds`] with its guard already read, inside or outside a protected branch.
+    fn ds_body(&mut self, inst: &Inst, b: usize, i: usize, guard: Option<V>) -> Result<(), Why> {
         let Fields::Ds {
             dst,
             addr,
@@ -7377,7 +7527,6 @@ impl<'a> Lower<'a> {
             return Err("GDS");
         }
         let name = inst.name();
-        let guard = self.guard(b, i)?;
         let c = self.cur;
         let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
         let dst_reg = match dst {
@@ -14281,6 +14430,33 @@ impl<'a> Lower<'a> {
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        if !self.guard_left_loads
+            && self.x.native.stage == HwStage::Cs
+            && self.x.native.wave64
+            && host_uses_wave32()
+            && Self::is_buffer_read(inst)
+        {
+            self.guard_left_stats.not_in_scope += 1;
+        }
+        if self.guard_left_loads && Self::is_buffer_read(inst) {
+            match guard {
+                None => self.guard_left_stats.guard_none += 1,
+                Some(g) => match self.buffer_branch_source(b, i) {
+                    BufferBranch::Safe => {
+                        self.guard_left_stats.protected += 1;
+                        return self.protected_read(inst, g, |l| l.buffer_body(inst, b, i, None));
+                    }
+                    BufferBranch::DescriptorPhi => self.guard_left_stats.descriptor_phi += 1,
+                    BufferBranch::Collective => self.guard_left_stats.collective += 1,
+                },
+            }
+        }
+        self.buffer_body(inst, b, i, guard)
+    }
+
+    /// [`Self::buffer`] with its guard already read, inside or outside a protected branch.
+    fn buffer_body(&mut self, inst: &Inst, b: usize, i: usize, guard: Option<V>) -> Result<(), Why> {
         let Fields::Buffer {
             data,
             addr,
@@ -14325,7 +14501,6 @@ impl<'a> Lower<'a> {
             Some("cmpswap") => Some(u32::MAX),
             Some(_) => return Err(name),
         };
-        let guard = self.guard(b, i)?;
         let c = self.cur;
         // A load, not a store or atomic, and a lane outside its guard: read byte 0.
         let idle_buf = guard.filter(|_| !store && atomic.is_none() && IDLE_BUFFER_READS.get());
