@@ -6110,6 +6110,10 @@ fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
 static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Release diagnosis (`LARP_DUMP_FLIGHTS`): the relay has said the flights a removed
+/// device's unblocked fences made landable, before it drains them.
+#[cfg(not(feature = "diagnostics"))]
+static FLIGHTS_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
@@ -7469,6 +7473,21 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
+                // A removed device unblocks every fence with `u64::MAX` (vkd3d-proton's
+                // `d3d12_device_removed_unblocks_fences`), so `landable` now lands the whole
+                // line: say the unfinished flights before the drain takes them away.
+                #[cfg(not(feature = "diagnostics"))]
+                let mut snapshot: Vec<String> = Vec::new();
+                #[cfg(feature = "diagnostics")]
+                let snapshot: Vec<String> = Vec::new();
+                #[cfg(not(feature = "diagnostics"))]
+                if dump_flights_on()
+                    && line.line.iter().any(|l| matches!(l, Late::Run(_)))
+                    && (completed.iter().any(|&c| c == u64::MAX) || removed_reason().is_some())
+                    && !FLIGHTS_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    snapshot = flights_snapshot(&line);
+                }
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -7477,11 +7496,17 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                break Ok(items);
+                break Ok((items, snapshot));
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok((items, snapshot)) => {
+                #[cfg(not(feature = "diagnostics"))]
+                log_flights("the relay, before landing a removed device's flights", snapshot);
+                #[cfg(feature = "diagnostics")]
+                let _ = snapshot;
+                host.relay_land(items, &mut fetch)
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -11808,7 +11833,12 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            if dump_flights_on() {
+                                // Release makes one group of all the submission's lists.
+                                wait_sync_release(self.event, "a host submission", &runs[..]);
+                            } else {
+                                WaitForSingleObject(self.event, INFINITE);
+                            }
                         }
                         stood(started);
                         working(true);
@@ -14495,9 +14525,282 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
+        // Opt-in release diagnosis (`LARP_DUMP_FLIGHTS=1`): poll so a removed device's
+        // breadcrumbs can finish printing, and say the active flights without blocking on
+        // their locks. Unset, the wait is the one call it always was.
+        if !dump_flights_on() {
+            // SAFETY: an event of ours.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut dumped = false;
+        let mut removed = false;
+        loop {
+            // SAFETY: an event of ours.
+            let ended = unsafe { WaitForSingleObject(event, 1000) }
+                != windows::Win32::Foundation::WAIT_TIMEOUT;
+            if !removed {
+                if let Some(reason) = removed_reason() {
+                    tracing::warn!(
+                        what,
+                        reason = ?reason,
+                        "host GPU device removed while waiting for the card; polling for breadcrumbs"
+                    );
+                    removed = true;
+                }
+            }
+            if !dumped && (removed || started.elapsed() >= std::time::Duration::from_secs(2)) {
+                // `false` when the line lock stayed busy: try again on the next slice.
+                dumped = dump_flights_release(what);
+            }
+            if ended {
+                return;
+            }
+            // Keep polling after a removal: vkd3d-proton prints its breadcrumbs report on
+            // stderr behind the failed submission, and the title must not be failed before it.
+        }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// Release diagnosis (`LARP_DUMP_FLIGHTS`): read once, so every wait path agrees.
+fn dump_flights_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_DUMP_FLIGHTS"))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// The host device's removed reason, if it is gone.
+fn removed_reason() -> Option<windows::core::Error> {
+    // SAFETY: a plain query.
+    host().and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// A flight dump cut into chunks of at most [`SNAPSHOT_BYTES`] bytes and [`SNAPSHOT_LINES`]
+/// lines, so one `tracing` call never carries an unbounded report.
+struct Snapshot {
+    chunks: Vec<String>,
+    current: String,
+    lines: usize,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+const SNAPSHOT_BYTES: usize = 8 << 10;
+#[cfg(not(feature = "diagnostics"))]
+const SNAPSHOT_LINES: usize = 100;
+#[cfg(not(feature = "diagnostics"))]
+const SNAPSHOT_PIPELINES: usize = 200;
+#[cfg(not(feature = "diagnostics"))]
+const SNAPSHOT_NOTE_CHARS: usize = 600;
+
+#[cfg(not(feature = "diagnostics"))]
+impl Snapshot {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            current: String::new(),
+            lines: 0,
+        }
+    }
+
+    fn line(&mut self, text: String) {
+        if self.lines >= SNAPSHOT_LINES || self.current.len() + text.len() + 1 > SNAPSHOT_BYTES {
+            self.flush();
+        }
+        self.current.push_str(&text);
+        self.current.push('\n');
+        self.lines += 1;
+    }
+
+    fn flush(&mut self) {
+        if !self.current.is_empty() {
+            self.chunks.push(std::mem::take(&mut self.current));
+            self.lines = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.flush();
+        self.chunks
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// Says a dump built outside every lock, in its bounded chunks.
+fn log_flights(what: &'static str, chunks: Vec<String>) {
+    let parts = chunks.len();
+    for (part, chunk) in chunks.into_iter().enumerate() {
+        tracing::warn!(what, part = part + 1, parts, "flights dump:\n{chunk}");
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// One list of a dump: all unique pipelines and both ends of its noted commands, taken with
+/// `try_lock` only; a busy lock is said instead of waited for.
+fn snapshot_list(snap: &mut Snapshot, list: &HostList, at: usize, of: usize) {
+    match list.pipelines.try_lock() {
+        Ok(pipelines) => {
+            snap.line(format!("  list {at} of {of}: {} unique pipelines", pipelines.len()));
+            for (i, name) in pipelines.iter().enumerate() {
+                if i == SNAPSHOT_PIPELINES {
+                    snap.line(format!("    ... {} more pipelines omitted", pipelines.len() - i));
+                    break;
+                }
+                let name: String = name.chars().take(1000).collect();
+                snap.line(format!("    pipeline: {name}"));
+            }
+        }
+        Err(_) => snap.line(format!("  list {at} of {of}: <pipelines lock busy>")),
+    }
+    match list.notes.try_lock() {
+        Ok(notes) => {
+            let total = notes.len();
+            snap.line(format!("  list {at} of {of}: {total} commands noted"));
+            if total == 0 {
+                return;
+            }
+            let indices: Vec<usize> = if total <= 80 {
+                (0..total).collect()
+            } else {
+                (0..16).chain(total - 64..total).collect()
+            };
+            let omitted = total.saturating_sub(indices.len());
+            for (pos, index) in indices.into_iter().enumerate() {
+                if total > 80 && pos == 16 {
+                    snap.line(format!("    ... {omitted} commands omitted ..."));
+                }
+                let (text, range) = &notes[index];
+                let cut = text.chars().nth(SNAPSHOT_NOTE_CHARS).is_some();
+                let mut text: String = text.chars().take(SNAPSHOT_NOTE_CHARS).collect();
+                if cut {
+                    text.push_str("...");
+                }
+                match range {
+                    Some((from, to)) => snap.line(format!("    {index}: {text} @ {from:#x}..{to:#x}")),
+                    None => snap.line(format!("    {index}: {text}")),
+                }
+            }
+        }
+        Err(_) => snap.line(format!("  list {at} of {of}: <notes lock busy>")),
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// The active flights, oldest of each host queue first, each with every list it holds.
+fn flights_snapshot(line: &Line) -> Vec<String> {
+    let mut snap = Snapshot::new();
+    snap.line(format!(
+        "unfinished, oldest of each host queue; the line holds {} lists",
+        line.lists
+    ));
+    let mut seen = [false; 2];
+    let mut found = 0;
+    for late in &line.line {
+        let Late::Run(flight) = late else { continue };
+        let queue = flight.queue.min(seen.len() - 1);
+        if seen[queue] {
+            continue;
+        }
+        seen[queue] = true;
+        found += 1;
+        snap.line(format!(
+            "submission {} ({} queue, fence {}), {} lists",
+            flight.number,
+            crate::queues::name(flight.queue),
+            flight.fence,
+            flight.order.len()
+        ));
+        for (k, &n) in flight.order.iter().enumerate() {
+            match flight.lists.get(n) {
+                Some(list) => snapshot_list(&mut snap, list.host(), k + 1, flight.order.len()),
+                None => snap.line(format!(
+                    "  list {} of {}: missing (index {n})",
+                    k + 1,
+                    flight.order.len()
+                )),
+            }
+        }
+    }
+    if found == 0 {
+        snap.line("no flight in the line".to_string());
+    }
+    snap.finish()
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// The lists a synchronous submission waits for, as [`flights_snapshot`] says flights.
+fn runs_snapshot(runs: &[&HostList]) -> Vec<String> {
+    let mut snap = Snapshot::new();
+    snap.line(format!("synchronous submission: {} held lists", runs.len()));
+    for (i, run) in runs.iter().enumerate() {
+        snapshot_list(&mut snap, run, i + 1, runs.len());
+    }
+    snap.finish()
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// [`wait_card`]'s release dump: up to three `try_lock` attempts so a busy line is not marked
+/// done for good; every lock is dropped before the chunks are logged.
+fn dump_flights_release(what: &'static str) -> bool {
+    for attempt in 0..3 {
+        if let Ok(line) = LINE.try_lock() {
+            let chunks = flights_snapshot(&line);
+            drop(line);
+            log_flights(what, chunks);
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    tracing::warn!(what, "flights dump: line lock busy after 3 attempts, no snapshot");
+    false
+}
+
+#[cfg(not(feature = "diagnostics"))]
+/// The synchronous submission's side of [`wait_card`]: poll so a removed device's fences
+/// (`u64::MAX`) and breadcrumbs are seen, dumping the held runs before the caller goes on.
+fn wait_sync_release(event: HANDLE, what: &'static str, runs: &[&HostList]) {
+    let started = std::time::Instant::now();
+    let mut dumped = false;
+    let mut removed = false;
+    loop {
+        if !removed {
+            if let Some(reason) = removed_reason() {
+                tracing::warn!(
+                    what,
+                    reason = ?reason,
+                    "host GPU device removed while a synchronous submission waited for the card"
+                );
+                removed = true;
+            }
+        }
+        if !dumped && (removed || started.elapsed() >= std::time::Duration::from_secs(2)) {
+            dumped = true;
+            log_flights(what, runs_snapshot(runs));
+        }
         // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        let ended =
+            unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT;
+        if ended {
+            // The fence may have been unblocked by a removal between the checks above.
+            if !removed {
+                if let Some(reason) = removed_reason() {
+                    tracing::warn!(
+                        what,
+                        reason = ?reason,
+                        "host GPU device removed while a synchronous submission waited for the card"
+                    );
+                    removed = true;
+                }
+            }
+            if !dumped && removed {
+                log_flights(what, runs_snapshot(runs));
+            }
+            return;
+        }
     }
 }
 
