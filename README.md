@@ -20,6 +20,8 @@ developer or publisher.
 
 ---
 
+> **Linux + NVIDIA (`linux-nv` branch):** Step-by-step build and launch guide — **[docs/linux-nv.md](docs/linux-nv.md)** (upstream Linux & AMD notes: **[docs/linux.md](docs/linux.md)**).
+
 ## Documentation Hub
 
 | Guide | What It Covers |
